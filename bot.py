@@ -1,4 +1,4 @@
-import json, os, sys, time, urllib.parse, urllib.request
+import json, os, sys, time, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
@@ -275,11 +275,52 @@ def message(e, pair, note):
         lines.append(note)
     return "\n".join(lines)
 
-def send(text):
+def clean_chat(chat):
+    """Accepts an ID with stray quotes or spaces, a t.me/c/ link, or a @username."""
+    chat = chat.strip().strip("\"'`").replace(" ", "")
+    if "t.me/c/" in chat:
+        return "-100" + chat.split("t.me/c/")[1].split("/")[0]
+    if chat.isdigit():
+        return ("-" if chat.startswith("100") else "-100") + chat
+    return chat.replace("\u2212", "-").replace("\u2013", "-")
+
+def telegram(method, params=None):
     token = os.environ["TELEGRAM_TOKEN"].strip()
+    data = urllib.parse.urlencode(params).encode() if params else None
+    try:
+        return get_json("https://api.telegram.org/bot%s/%s" % (token, method), data)
+    except urllib.error.HTTPError as err:
+        try:
+            reason = json.load(err).get("description", err.reason)
+        except Exception:
+            reason = err.reason
+        raise RuntimeError("TELEGRAM SAYS: %s (error %s)" % (reason, err.code)) from None
+
+def explain():
+    """Prints which bot the token belongs to and which chats it can see."""
+    try:
+        print("Token belongs to: @%s" % telegram("getMe")["result"].get("username"))
+        seen = {}
+        for u in telegram("getUpdates")["result"]:
+            for part in u.values():
+                if isinstance(part, dict) and "chat" in part:
+                    seen[part["chat"]["id"]] = part["chat"].get("title", "private chat")
+        for cid, title in seen.items():
+            if cid < 0:
+                print("Bot can see channel/group: %s  ID: %s" % (title, cid))
+        if not any(cid < 0 for cid in seen):
+            print("Bot sees no channel yet. Post a new message in the channel and run again.")
+    except Exception as err:
+        print(err)
+
+def send(text):
     for chat in os.environ["TELEGRAM_CHAT_ID"].split(","):
-        data = urllib.parse.urlencode({"chat_id": chat.strip(), "text": text}).encode()
-        get_json("https://api.telegram.org/bot%s/sendMessage" % token, data)
+        try:
+            telegram("sendMessage", {"chat_id": clean_chat(chat), "text": text})
+        except RuntimeError as err:
+            print(err)
+            explain()
+            sys.exit(str(err))
         time.sleep(1)
 
 def main():
