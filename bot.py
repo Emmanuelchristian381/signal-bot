@@ -1,17 +1,21 @@
-import json, os, sys, time, urllib.error, urllib.parse, urllib.request
+import hashlib, json, os, sys, time, urllib.error, urllib.parse, urllib.request
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 # ---------- Settings you can change ----------
-PAIRS = ["XAU/USD", "BTC/USDT", "EUR/USD", "GBP/USD"]
+PAIRS = ["XAU/USD", "EUR/USD", "GBP/USD", "USD/JPY", "AUD/USD", "USD/CAD", "USD/CHF", "NZD/USD",
+         "BTC/USDT", "ETH/USDT"]
 STRATEGIES = {"A": True, "B": True, "C": True}
 RANGE_LEN, SHIFT_LEN = 8, 2
 TP_COUNT, TP_STEP = 5, 1.0
 SL_ATR, MAX_BARS = 0.10, 30
-SEND_WINDOW_HOURS = 6
+SEND_WINDOW_HOURS = 1
+MINUTES = 15            # candle size
+MAX_SIGNAL_AGE_MIN = 20  # older new signals are not sent
 STATE_FILE = "sent.json"
 NAMES = {"A": "Sweep + CISD", "B": "BOS retest", "C": "CRT"}
 HOUR = 3600
+BAR = MINUTES * 60
 
 # ---------- Prices ----------
 def get_json(url, data=None):
@@ -20,11 +24,11 @@ def get_json(url, data=None):
         return json.load(r)
 
 def binance(symbol):
-    rows = get_json("https://data-api.binance.vision/api/v3/klines?symbol=%s&interval=1h&limit=1000" % symbol)
+    rows = get_json("https://data-api.binance.vision/api/v3/klines?symbol=%s&interval=%dm&limit=1000" % (symbol, MINUTES))
     return [(int(r[0]) // 1000, float(r[1]), float(r[2]), float(r[3]), float(r[4])) for r in rows]
 
 def twelve(symbol):
-    q = urllib.parse.urlencode({"symbol": symbol, "interval": "1h", "outputsize": 3000,
+    q = urllib.parse.urlencode({"symbol": symbol, "interval": "%dmin" % MINUTES, "outputsize": 3000,
                                 "timezone": "UTC", "apikey": os.environ["TWELVEDATA_KEY"]})
     d = get_json("https://api.twelvedata.com/time_series?" + q)
     if "values" not in d:
@@ -37,7 +41,7 @@ def twelve(symbol):
 
 def closed(bars):
     now = time.time()
-    return [b for b in bars if b[0] + HOUR <= now]
+    return [b for b in bars if b[0] + BAR <= now]
 
 def load(pair):
     """Returns (bars, silver_bars or None, note)."""
@@ -51,11 +55,7 @@ def load(pair):
         print("XAU/USD feed failed (%s), using gold token PAXG" % e)
         gold = [b for b in closed(binance("PAXGUSDT")) if datetime.fromtimestamp(b[0], timezone.utc).weekday() < 5]
         note = "Price from PAXG gold token. Check your broker's price before entering."
-    try:
-        silver = closed(twelve("XAG/USD")) if not note else None
-    except Exception as e:
-        print("Silver feed failed:", e)
-        silver = None
+    silver = None  # silver is not available on the free price plan
     if silver is None:
         note = (note + " SMT check is off.").strip()
     return gold, silver, note
@@ -248,11 +248,13 @@ def run(bars, silver, crypto):
 
 # ---------- Telegram ----------
 def fmt(v, pair):
-    return "%.5f" % v if pair in ("EUR/USD", "GBP/USD") else "%.2f" % v
+    if pair.startswith(("XAU", "BTC", "ETH")):
+        return "%.2f" % v
+    return ("%.3f" if "JPY" in pair else "%.5f") % v
 
 def message(e, pair, note):
-    closed_at = datetime.fromtimestamp(e["time"] + HOUR, ZoneInfo("Africa/Lagos"))
-    head = "%s 1H | %s: %s" % (pair, e["strategy"], NAMES[e["strategy"]])
+    closed_at = datetime.fromtimestamp(e["time"] + BAR, ZoneInfo("Africa/Lagos"))
+    head = "%s %dM | %s: %s" % (pair, MINUTES, e["strategy"], NAMES[e["strategy"]])
     k = e["kind"]
     if k == "signal":
         side = "BUY" if e["dir"] == 1 else "SELL"
@@ -260,8 +262,6 @@ def message(e, pair, note):
                  "%s: %s" % ("Entry (market)" if e["market"] else "Entry (%s limit)" % side.lower(), fmt(e["entry"], pair)),
                  "SL: " + fmt(e["stop"], pair)]
         lines += ["TP%d: %s" % (n + 1, fmt(v, pair)) for n, v in enumerate(e["tps"])]
-        if time.time() - (e["time"] + HOUR) > 2 * HOUR:
-            lines.append("LATE ALERT: do not chase this one.")
     else:
         text = {"filled": lambda: "Entry reached at " + fmt(e["entry"], pair),
                 "cancelled": lambda: "Setup cancelled. Delete the pending order.",
@@ -326,8 +326,13 @@ def send(text):
 def main():
     first = not os.path.exists(STATE_FILE)
     sent = [] if first else json.load(open(STATE_FILE))
-    manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
+    hello = "hello|" + hashlib.sha256(os.environ.get("TELEGRAM_CHAT_ID", "").encode()).hexdigest()[:10]
     status, ok = [], 0
+    # Only check once per candle, so two timers never use the price allowance twice
+    ran = "ran|%d" % (time.time() // BAR)
+    if ran in sent and hello in sent:
+        print("Already checked this candle. Nothing to do.")
+        return
     try:
         for pair in PAIRS:
             try:
@@ -339,20 +344,25 @@ def main():
                 status.append("%s: FAILED (%s)" % (pair, err))
                 continue
             for e in events:
-                if time.time() - (e["time"] + HOUR) > SEND_WINDOW_HOURS * HOUR:
+                if time.time() - (e["time"] + BAR) > SEND_WINDOW_HOURS * HOUR:
                     continue
                 key = "%s|%s|%s|%s|%s" % (pair, e["strategy"], e["kind"], e.get("n", ""), e["time"])
                 if key in sent:
                     continue
-                if not first:
+                late = e["kind"] == "signal" and time.time() - (e["time"] + BAR) > MAX_SIGNAL_AGE_MIN * 60
+                if not first and not late:
                     send(message(e, pair, note))
                 sent.append(key)
         print("\n".join(status))
-        if first or manual:
-            send("Signal bot connected.\n" + "\n".join(status))
+        # Say hello once, and again whenever the list of chats changes
+        if hello not in sent:
+            send("Signal bot connected (%d-minute signals).\n" % MINUTES + "\n".join(status))
+            sent.append(hello)
     finally:
         # The first run only records what already happened, once Telegram works
         if not first or ok and sys.exc_info()[0] is None:
+            if ok and sys.exc_info()[0] is None:
+                sent = [k for k in sent if not k.startswith("ran|")] + [ran]
             json.dump(sent[-800:], open(STATE_FILE, "w"))
     if not ok:
         sys.exit("Every price feed failed")
