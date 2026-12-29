@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 # ---------- Settings you can change ----------
 PAIRS = ["XAU/USD", "EUR/USD", "GBP/USD", "USD/JPY", "AUD/USD", "USD/CAD", "USD/CHF", "NZD/USD",
          "BTC/USDT", "ETH/USDT"]
-STRATEGIES = {"A": True, "B": True, "C": True}
+STRATEGIES = {"A": True, "B": True, "C": True, "D": True, "E": True}
 RANGE_LEN, SHIFT_LEN = 8, 2
 TP_COUNT, TP_STEP = 5, 1.0
 SL_ATR, MAX_BARS = 0.10, 30
@@ -13,7 +13,7 @@ SEND_WINDOW_HOURS = 1
 MINUTES = 15            # candle size
 MAX_SIGNAL_AGE_MIN = 20  # older new signals are not sent
 STATE_FILE = "sent.json"
-NAMES = {"A": "Sweep + CISD", "B": "BOS retest", "C": "CRT"}
+NAMES = {"A": "Sweep + CISD", "B": "SMC trend", "C": "CRT turtle soup", "D": "SMC reversal", "E": "APA"}
 HOUR = 3600
 BAR = MINUTES * 60
 
@@ -84,12 +84,23 @@ def run(bars, silver, crypto):
     events = []
     H = [b[2] for b in bars]
     L = [b[3] for b in bars]
-    trades = {k: {"state": 0} for k in "ABC"}
+    trades = {k: {"state": 0} for k in "ABCDE"}
     setups = {1: {"state": 0}, -1: {"state": 0}}
     rng_hi = rng_lo = min_hi = min_lo = None
     hi_used = lo_used = True
     down_open = up_open = down_hi = down_lo = up_hi = up_lo = None
-    atr, days, cur_key = None, [], None
+    atr = None
+    block, h4h, h4l = None, [], []                    # 4-hour candles built from the 15M ones
+    sw_h, sw_l, trend = [], [], 0                     # 4-hour swings and trend
+    crt = None                                        # C: previous 4-hour range
+    c_set = None                                      # C: setup after a sweep
+    b_set = {1: None, -1: None}                       # B: order block waiting for liquidity
+    ob_i = {1: -1, -1: -1}                            # candle number of the order block
+    fvg = {1: (-1, None), -1: (-1, None)}             # latest price gap: (candle, near edge)
+    liq_hi = liq_lo = st_hi = st_lo = None            # D: SMC
+    d_dir, d_ext, d_tgt, d_bar, d_fvg = 0, None, None, 0, False
+    swing = {1: None, -1: None}                       # E: APA, last swing high (1) and low (-1)
+    apa = {1: None, -1: None}                         # E: level waiting, keyed by trade direction
 
     sm = {b[0]: b for b in silver} if silver else {}
     s_hist_h, s_hist_l = [], []
@@ -99,9 +110,9 @@ def run(bars, silver, crypto):
         events.append(dict(time=bars[i][0], strategy=k, kind=kind, **info))
 
     def price(t, n):
-        return t["entry"] + t["dir"] * n * TP_STEP * t["risk"]
+        return t["entry"] + t["dir"] * n * t["step"] * t["risk"]
 
-    def arm(i, k, d, entry, stop, market):
+    def arm(i, k, d, entry, stop, market, step=TP_STEP, at_target=False):
         if not STRATEGIES[k] or entry is None or stop is None:
             return
         c = bars[i][4]
@@ -113,7 +124,7 @@ def run(bars, silver, crypto):
             emit(i, k, "replaced_pending")
         if old["state"] == 2:
             emit(i, k, "replaced_open")
-        t = dict(state=2 if market else 1, dir=d, bar=i, hit=0, entry=entry, stop=stop, risk=risk)
+        t = dict(state=2 if market else 1, dir=d, bar=i, hit=0, entry=entry, stop=stop, risk=risk, step=step, drop=TP_COUNT if at_target else 1)
         trades[k] = t
         emit(i, k, "signal", dir=d, market=market, entry=entry, stop=stop,
              tps=[price(t, n) for n in range(1, TP_COUNT + 1)])
@@ -130,7 +141,7 @@ def run(bars, silver, crypto):
                 t["state"] = 2
                 filled_now = True
                 emit(i, k, "filled", entry=t["entry"])
-            elif (best - price(t, 1)) * d >= 0 or i - t["bar"] > MAX_BARS:
+            elif (best - price(t, t["drop"])) * d >= 0 or i - t["bar"] > (96 if t["drop"] > 1 else MAX_BARS):
                 t["state"] = 0
                 emit(i, k, "cancelled")
         if t["state"] == 2:
@@ -149,16 +160,33 @@ def run(bars, silver, crypto):
         tr = h - l if prev is None else max(h - l, abs(h - prev[4]), abs(l - prev[4]))
         atr = tr if atr is None else (atr * 13 + tr) / 14
 
-        # Daily candles for CRT
-        key = day_key(ts, crypto)
-        new_day = key != cur_key
-        if new_day:
-            cur_key = key
-            days.append([o, h, l, c])
+        # 4-hour candles, swings and trend
+        key = ts // 14400
+        new_block = key != block
+        if new_block:
+            if block is not None:
+                crt = {"hi": h4h[-1], "lo": h4l[-1], "used": False}
+                for vals, store, sign in ((h4h, sw_h, 1), (h4l, sw_l, -1)):
+                    v = pivot(vals, len(vals) - 1, 2, sign)
+                    if v is not None:
+                        store.append(v)
+                if len(sw_h) > 1 and len(sw_l) > 1:
+                    up = sw_h[-1] > sw_h[-2] and sw_l[-1] > sw_l[-2]
+                    down = sw_h[-1] < sw_h[-2] and sw_l[-1] < sw_l[-2]
+                    trend = 1 if up else -1 if down else 0
+            block = key
+            h4h.append(h)
+            h4l.append(l)
         else:
-            days[-1][1] = max(days[-1][1], h)
-            days[-1][2] = min(days[-1][2], l)
-            days[-1][3] = c
+            h4h[-1] = max(h4h[-1], h)
+            h4l[-1] = min(h4l[-1], l)
+
+        # Price gaps (FVG)
+        if i >= 2:
+            if l > H[i - 2]:
+                fvg[1] = (i, l)
+            if h < L[i - 2]:
+                fvg[-1] = (i, h)
 
         # Silver data for SMT
         s_piv_h = s_piv_l = None
@@ -176,14 +204,14 @@ def run(bars, silver, crypto):
         if c > o and not (prev and prev[4] > prev[1]):
             up_open = o
         if c < o:
-            down_hi, down_lo = h, l
+            down_hi, down_lo, ob_i[1] = h, l, i
         if c > o:
-            up_hi, up_lo = h, l
+            up_hi, up_lo, ob_i[-1] = h, l, i
 
         bos_up = not hi_used and c > rng_hi
         bos_down = not lo_used and c < rng_lo
 
-        for k in "ABC":
+        for k in "ABCDE":
             manage(i, k)
 
         # A: sweep, shift, CISD retest
@@ -209,20 +237,138 @@ def run(bars, silver, crypto):
                         arm(i, "A", d, s["cisd"], s["extreme"] - d * SL_ATR * atr, False)
                         s["state"] = 0
 
-        # B: retest after a break of structure
-        if bos_up and down_hi is not None:
-            arm(i, "B", 1, down_hi, down_lo - SL_ATR * atr, False)
-        if bos_down and up_lo is not None:
-            arm(i, "B", -1, up_lo, up_hi + SL_ATR * atr, False)
+        # B: SMC with the 4H trend - break of structure, order block + gap, wait for liquidity
+        if STRATEGIES["B"]:
+            for d, broke in ((1, bos_up), (-1, bos_down)):
+                s = b_set[d]
+                if s:
+                    touched = (s["near"] - (l if d == 1 else h)) * d >= 0
+                    if touched or i - s["bar"] > 96 or trend != d:
+                        b_set[d] = None
+                    else:
+                        s["tgt"] = max(s["tgt"], h) if d == 1 else min(s["tgt"], l)
+                        m = pivot(L, i, 2, -1) if d == 1 else pivot(H, i, 2, 1)
+                        if m is not None and i - 2 > s["bar"] and (m - s["near"]) * d > 0:
+                            stop = s["far"] - d * SL_ATR * atr
+                            risk = (s["near"] - stop) * d
+                            rr = (s["tgt"] - s["near"]) * d / risk if risk > 0 else 0
+                            if rr >= 2 and trades["B"]["state"] == 0:
+                                arm(i, "B", d, s["near"], stop, False, rr / TP_COUNT, True)
+                            b_set[d] = None
+                ob = (down_hi, down_lo) if d == 1 else (up_lo, up_hi)
+                if broke and trend == d and ob[0] is not None and fvg[d][0] > ob_i[d]:
+                    b_set[d] = {"near": ob[0], "far": ob[1], "bar": i, "tgt": h if d == 1 else l}
 
-        # C: CRT
-        if new_day and len(days) >= 4:
-            _, h1, l1, c1 = days[-2]
-            _, h2, l2, _ = days[-3]
-            if l1 < l2 and h1 <= h2 and c1 > l2 and c > l1:
-                arm(i, "C", 1, c, l1 - SL_ATR * atr, True)
-            if h1 > h2 and l1 >= l2 and c1 < h2 and c < h1:
-                arm(i, "C", -1, c, h1 + SL_ATR * atr, True)
+        # C: CRT turtle soup - sweep the last 4H range, structure shift, enter on the gap
+        if STRATEGIES["C"]:
+            if c_set is None and crt and not crt["used"]:
+                if h > crt["hi"] and l >= crt["lo"]:
+                    c_set = {"d": -1, "ext": h, "tgt": crt["lo"], "bar": i, "mss": False}
+                elif l < crt["lo"] and h <= crt["hi"]:
+                    c_set = {"d": 1, "ext": l, "tgt": crt["hi"], "bar": i, "mss": False}
+                if c_set:
+                    crt["used"] = True
+            if c_set:
+                d = c_set["d"]
+                c_set["ext"] = max(c_set["ext"], h) if d == -1 else min(c_set["ext"], l)
+                level = st_lo if d == -1 else st_hi
+                if level is not None and (c - level) * d > 0:
+                    c_set["mss"] = True
+                reached = (h if d == 1 else -l) >= c_set["tgt"] * d
+                if reached or i - c_set["bar"] > 16:
+                    c_set = None
+                elif c_set["mss"] and fvg[d][0] > c_set["bar"]:
+                    entry = fvg[d][1]
+                    stop = c_set["ext"] - d * SL_ATR * atr
+                    risk = (entry - stop) * d
+                    rr = (c_set["tgt"] - entry) * d / risk if risk > 0 else 0
+                    if rr >= 2 and trades["C"]["state"] == 0:
+                        arm(i, "C", d, entry, stop, False, rr / TP_COUNT, True)
+                    c_set = None
+
+        utc = datetime.fromtimestamp(ts, timezone.utc)
+
+        # D: SMC - liquidity sweep, change of character, limit order at the last opposite candle
+        if STRATEGIES["D"]:
+            flat = trades["D"]["state"] == 0
+            if flat and d_dir == 0 and 7 <= utc.hour < 17:
+                if liq_hi is not None and liq_lo is not None and h > liq_hi:
+                    d_dir, d_ext, d_tgt, d_bar, liq_hi = -1, h, liq_lo, i, None
+                    d_fvg = False
+                elif liq_lo is not None and liq_hi is not None and l < liq_lo:
+                    d_dir, d_ext, d_tgt, d_bar, liq_lo = 1, l, liq_hi, i, None
+                    d_fvg = False
+            if d_dir:
+                d_ext = max(d_ext, h) if d_dir == -1 else min(d_ext, l)
+                if i - d_bar >= 2 and (h < L[i - 2] if d_dir == -1 else l > H[i - 2]):
+                    d_fvg = True
+                level = st_lo if d_dir == -1 else st_hi
+                choch = level is not None and (c - level) * d_dir > 0
+                if choch and flat and d_fvg:
+                    entry = up_lo if d_dir == -1 else down_hi
+                    if entry is not None:
+                        stop = d_ext - d_dir * SL_ATR * atr
+                        risk = (entry - stop) * d_dir
+                        rr = (d_tgt - entry) * d_dir / risk if risk > 0 else 0
+                        if rr >= 3:
+                            arm(i, "D", d_dir, entry, stop, False, rr / TP_COUNT, True)
+                    d_dir = 0
+                elif i - d_bar > MAX_BARS:
+                    d_dir = 0
+
+        # E: APA - a lower high (higher low) whose move breaks structure, then a retest of it
+        if STRATEGIES["E"]:
+            sh, sl = pivot(H, i, 5, 1), pivot(L, i, 5, -1)
+            for d in (-1, 1):                     # -1 sell, 1 buy
+                a = apa[d]
+                if a:
+                    leg = sl if d == -1 else sh   # swing that ends the breaking move
+                    if (c - a["far"]) * d < 0:
+                        apa[d] = None             # closed beyond the zone: invalid
+                        continue
+                    if (c - a["base"]) * d > 0:
+                        a["broke"] = True
+                    if a["broke"] and leg is not None and (leg - a["base"]) * d > 0:
+                        a["target"] = leg
+                    if a["target"] is None:
+                        continue
+                    wick = h if d == -1 else l
+                    if (a["near"] - wick) * d < 0:
+                        continue                  # price is not back in the zone yet
+                    body = abs(c - o)
+                    tail = h - max(o, c) if d == -1 else min(o, c) - l
+                    pin = tail >= 2 * body
+                    engulf = prev is not None and (c - o) * d > 0 and (prev[4] - prev[1]) * d < 0 and (c - prev[1]) * d >= 0
+                    if pin or engulf:
+                        end = min(a["far"], l) if d == 1 else max(a["far"], h)
+                        stop = end - d * SL_ATR * atr
+                        risk = (c - stop) * d
+                        rr = (a["target"] - c) * d / risk if risk > 0 else 0
+                        if rr >= 2 and trades["E"]["state"] == 0:
+                            arm(i, "E", d, c, stop, True, rr / TP_COUNT, True)
+                            apa[d] = None
+            for side, new in ((1, sh), (-1, sl)):
+                if new is None:
+                    continue
+                d = -side                         # swing high gives a sell level
+                base = swing[-side]
+                lower = swing[side] is not None and (swing[side] - new) * side > 0
+                if lower and base is not None and not (apa[d] and apa[d]["broke"]):
+                    # The zone is the whole candle that made the swing
+                    near, far = (L[i - 5], H[i - 5]) if side == 1 else (H[i - 5], L[i - 5])
+                    apa[d] = {"near": near, "far": far, "base": base, "broke": False, "target": None}
+                swing[side] = new
+
+        lh, ll = pivot(H, i, 20, 1), pivot(L, i, 20, -1)
+        mh, ml = pivot(H, i, 3, 1), pivot(L, i, 3, -1)
+        if lh is not None:
+            liq_hi = lh
+        if ll is not None:
+            liq_lo = ll
+        if mh is not None:
+            st_hi = mh
+        if ml is not None:
+            st_lo = ml
 
         if bos_up:
             hi_used = True
@@ -262,6 +408,8 @@ def message(e, pair, note):
                  "%s: %s" % ("Entry (market)" if e["market"] else "Entry (%s limit)" % side.lower(), fmt(e["entry"], pair)),
                  "SL: " + fmt(e["stop"], pair)]
         lines += ["TP%d: %s" % (n + 1, fmt(v, pair)) for n, v in enumerate(e["tps"])]
+        if e["strategy"] != "A":
+            lines.append("New strategy, not tested yet: demo only.")
     else:
         text = {"filled": lambda: "Entry reached at " + fmt(e["entry"], pair),
                 "cancelled": lambda: "Setup cancelled. Delete the pending order.",
