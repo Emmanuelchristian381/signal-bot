@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 # ---------- Settings you can change ----------
 PAIRS = ["XAU/USD", "EUR/USD", "GBP/USD", "USD/JPY", "AUD/USD", "USD/CAD", "USD/CHF", "NZD/USD",
          "BTC/USDT", "ETH/USDT"]
-STRATEGIES = {"A": True, "B": True, "C": True, "D": True, "E": True}
+STRATEGIES = {"A": True, "B": True, "C": True, "D": True, "E": True, "F": True, "G": True}
 RANGE_LEN, SHIFT_LEN = 8, 2
 TP_COUNT, TP_STEP = 5, 1.0
 SL_ATR, MAX_BARS = 0.10, 30
@@ -13,7 +13,7 @@ SEND_WINDOW_HOURS = 1
 MINUTES = 15            # candle size
 MAX_SIGNAL_AGE_MIN = 20  # older new signals are not sent
 STATE_FILE = "sent.json"
-NAMES = {"A": "Sweep + CISD", "B": "SMC trend", "C": "CRT turtle soup", "D": "SMC reversal", "E": "APA"}
+NAMES = {"A": "Sweep + CISD", "B": "SMC trend", "C": "CRT turtle soup", "D": "SMC reversal", "E": "APA", "F": "Break and retest", "G": "ICT"}
 HOUR = 3600
 BAR = MINUTES * 60
 
@@ -84,12 +84,17 @@ def run(bars, silver, crypto):
     events = []
     H = [b[2] for b in bars]
     L = [b[3] for b in bars]
-    trades = {k: {"state": 0} for k in "ABCDE"}
+    trades = {k: {"state": 0} for k in "ABCDEFG"}
     setups = {1: {"state": 0}, -1: {"state": 0}}
     rng_hi = rng_lo = min_hi = min_lo = None
     hi_used = lo_used = True
     down_open = up_open = down_hi = down_lo = up_hi = up_lo = None
     atr = None
+    hour_key, h1h, h1l = None, [], []                 # F: 1-hour candles
+    box = {1: None, -1: None}                         # F: level to break (1 up, -1 down)
+    f_set = {1: None, -1: None}
+    g_set = {1: None, -1: None}
+    st_hc = st_lc = None                              # G: candle that made each minor swing
     block, h4h, h4l = None, [], []                    # 4-hour candles built from the 15M ones
     sw_h, sw_l, trend = [], [], 0                     # 4-hour swings and trend
     crt = None                                        # C: previous 4-hour range
@@ -211,7 +216,7 @@ def run(bars, silver, crypto):
         bos_up = not hi_used and c > rng_hi
         bos_down = not lo_used and c < rng_lo
 
-        for k in "ABCDE":
+        for k in "ABCDEFG":
             manage(i, k)
 
         # A: sweep, shift, CISD retest
@@ -359,6 +364,85 @@ def run(bars, silver, crypto):
                     apa[d] = {"near": near, "far": far, "base": base, "broke": False, "target": None}
                 swing[side] = new
 
+        # F: break and retest of a 1-hour level
+        if ts // 3600 != hour_key:
+            if hour_key is not None:
+                for d, vals in ((1, h1h), (-1, h1l)):
+                    v = pivot(vals, len(vals) - 1, 2, d)
+                    if v is not None:
+                        box[d] = v
+            hour_key = ts // 3600
+            h1h.append(h)
+            h1l.append(l)
+        else:
+            h1h[-1] = max(h1h[-1], h)
+            h1l[-1] = min(h1l[-1], l)
+        if STRATEGIES["F"]:
+            for d in (1, -1):
+                half = 0.15 * atr
+                s = f_set[d]
+                if s is None:
+                    lv = box[d]
+                    if lv is not None and (c - (lv + d * half)) * d > 0 and prev and (prev[4] - (lv + d * half)) * d <= 0:
+                        f_set[d] = {"lv": lv, "half": half, "peak": h if d == 1 else l, "back": False,
+                                    "low": None, "hl": False, "bar": i}
+                        box[d] = None
+                    continue
+                if i - s["bar"] > 96:
+                    f_set[d] = None
+                    continue
+                if not s["back"]:
+                    s["peak"] = max(s["peak"], h) if d == 1 else min(s["peak"], l)
+                    if (c - (s["lv"] - d * s["half"])) * d < 0:
+                        s["back"], s["low"] = True, l if d == 1 else h
+                    continue
+                wick = l if d == 1 else h
+                if (s["low"] - wick) * d > 0:
+                    s["low"], s["hl"] = wick, False
+                m = pivot(L, i, 2, -1) if d == 1 else pivot(H, i, 2, 1)
+                if m is not None and (m - s["low"]) * d > 0:
+                    s["hl"] = True
+                if s["hl"] and (c - (s["lv"] + d * s["half"])) * d > 0:
+                    stop = s["low"] - d * SL_ATR * atr
+                    risk = (c - stop) * d
+                    rr = (s["peak"] - c) * d / risk if risk > 0 else 0
+                    if rr >= 1 and trades["F"]["state"] == 0:
+                        arm(i, "F", d, c, stop, True, rr / TP_COUNT, True)
+                    f_set[d] = None
+
+        # G: ICT - break, inducement taken, order block, market shift, retest
+        if STRATEGIES["G"]:
+            for d, broke in ((1, bos_up), (-1, bos_down)):
+                s = g_set[d]
+                if s:
+                    wick = l if d == 1 else h
+                    if i - s["bar"] > 96 or (c - s["far"]) * d < 0:
+                        g_set[d] = None
+                    else:
+                        s["tgt"] = max(s["tgt"], h) if d == 1 else min(s["tgt"], l)
+                        m = pivot(L, i, 3, -1) if d == 1 else pivot(H, i, 3, 1)
+                        if s["idm"] is None:
+                            if m is not None and i - 3 > s["bar"] and (m - s["near"]) * d > 0:
+                                s["idm"] = m
+                        elif (s["idm"] - wick) * d > 0:
+                            s["swept"] = True
+                        if s["swept"] and (s["near"] - wick) * d >= 0:
+                            s["at_ob"] = True
+                        level = st_hi if d == 1 else st_lo
+                        zone = st_hc if d == 1 else st_lc
+                        if s["at_ob"] and level is not None and (c - level) * d > 0:
+                            entry = zone[0] if d == 1 else zone[1]
+                            stop = (zone[1] if d == 1 else zone[0]) - d * SL_ATR * atr
+                            risk = (entry - stop) * d
+                            rr = (s["tgt"] - entry) * d / risk if risk > 0 else 0
+                            if rr >= 2 and trades["G"]["state"] == 0:
+                                arm(i, "G", d, entry, stop, False, rr / TP_COUNT, True)
+                            g_set[d] = None
+                ob = (down_hi, down_lo) if d == 1 else (up_lo, up_hi)
+                if broke and ob[0] is not None and g_set[d] is None:
+                    g_set[d] = {"near": ob[0], "far": ob[1], "bar": i, "tgt": h if d == 1 else l,
+                                "idm": None, "swept": False, "at_ob": False}
+
         lh, ll = pivot(H, i, 20, 1), pivot(L, i, 20, -1)
         mh, ml = pivot(H, i, 3, 1), pivot(L, i, 3, -1)
         if lh is not None:
@@ -366,9 +450,9 @@ def run(bars, silver, crypto):
         if ll is not None:
             liq_lo = ll
         if mh is not None:
-            st_hi = mh
+            st_hi, st_hc = mh, (H[i - 3], L[i - 3])
         if ml is not None:
-            st_lo = ml
+            st_lo, st_lc = ml, (H[i - 3], L[i - 3])
 
         if bos_up:
             hi_used = True
