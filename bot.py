@@ -280,8 +280,9 @@ def clean_chat(chat):
     chat = chat.strip().strip("\"'`").replace(" ", "")
     if "t.me/c/" in chat:
         return "-100" + chat.split("t.me/c/")[1].split("/")[0]
-    if chat.isdigit():
-        return ("-" if chat.startswith("100") else "-100") + chat
+    # A plain number is a personal chat. Only a full channel ID missing its minus needs help
+    if chat.isdigit() and len(chat) >= 13 and chat.startswith("100"):
+        return "-" + chat
     return chat.replace("\u2212", "-").replace("\u2013", "-")
 
 def telegram(method, params=None):
@@ -314,14 +315,19 @@ def explain():
         print(err)
 
 def send(text):
-    for chat in os.environ["TELEGRAM_CHAT_ID"].split(","):
+    """Sends to every chat. One broken chat must not block the others."""
+    chats = [c for c in os.environ["TELEGRAM_CHAT_ID"].split(",") if c.strip()]
+    errors = []
+    for n, chat in enumerate(chats, 1):
         try:
             telegram("sendMessage", {"chat_id": clean_chat(chat), "text": text})
         except RuntimeError as err:
-            print(err)
-            explain()
-            sys.exit(str(err))
+            print("Chat number %d failed. %s" % (n, err))
+            errors.append(str(err))
         time.sleep(1)
+    if len(errors) == len(chats):
+        explain()
+        sys.exit(errors[0] if errors else "TELEGRAM_CHAT_ID is empty")
 
 def main():
     first = not os.path.exists(STATE_FILE)
