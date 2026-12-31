@@ -4,6 +4,7 @@ from zoneinfo import ZoneInfo
 
 # ---------- Settings you can change ----------
 SEND_SEVEN = False      # True also sends strategies B to H, on all the pairs below
+ICC_EXTRA = ["EUR/USD"]  # other pairs for ICC only (Mentor stays on gold)
 PAIRS = ["XAU/USD", "EUR/USD", "GBP/USD", "USD/JPY", "AUD/USD", "USD/CAD", "USD/CHF", "NZD/USD",
          "BTC/USDT", "ETH/USDT"]
 STRATEGIES = {"A": True, "B": True, "C": True, "D": True, "E": True, "F": True, "G": True}
@@ -766,8 +767,9 @@ def message(e, pair, note):
         lines += ["TP%d: %s" % (n + 1, fmt(v, pair)) for n, v in enumerate(e["tps"])]
         lines.append("Skip it if price has already reached TP1 or SL.")
         lines.append("Close at TP%d. Use 0.01 lot." % CLOSE_AT[e["strategy"]])
-        if pair == "XAU/USD":
-            lines.append("If SL is hit you lose about $%.0f. Skip it if that is more than $30." % abs(e["entry"] - e["stop"]))
+        if pair in ("XAU/USD", "EUR/USD"):
+            loss = abs(e["entry"] - e["stop"]) * (1 if pair == "XAU/USD" else 1000)     # $ at 0.01 lot
+            lines.append("If SL is hit you lose about $%.0f. Skip it if that is more than $30." % loss)
         lines.append("Results not proven. You can lose money.")
     else:
         text = {"stopped": lambda: "Stop loss hit at " + fmt(e["stop"], pair),
@@ -837,7 +839,7 @@ def send(text):
 def main():
     first = not os.path.exists(STATE_FILE)
     sent = [] if first else json.load(open(STATE_FILE))
-    hello = "hello|v2|" + hashlib.sha256(os.environ.get("TELEGRAM_CHAT_ID", "").encode()).hexdigest()[:10]
+    hello = "hello|v3|" + hashlib.sha256(os.environ.get("TELEGRAM_CHAT_ID", "").encode()).hexdigest()[:10]
     status, ok = [], 0
     # A to G are checked once an hour, ICC on gold every 15 minutes
     ran = "ran|%d" % (time.time() // HOUR)
@@ -847,17 +849,22 @@ def main():
         print("Already checked this candle. Nothing to do.")
         return
     try:
-        for pair in (PAIRS if SEND_SEVEN else ["XAU/USD"]):
-            if pair != "XAU/USD" and not hourly:
+        for pair in (PAIRS if SEND_SEVEN else ["XAU/USD"] + ICC_EXTRA):
+            if pair != "XAU/USD" and pair not in ICC_EXTRA and not hourly:
                 continue
             try:
                 if pair == "XAU/USD":
                     bars, m15, note = load_gold()
+                elif pair in ICC_EXTRA:
+                    m15, note = closed(twelve(pair, "15min", 5000), 900), ""
+                    bars = closed(resample(m15, HOUR), HOUR)
                 else:
                     bars, m15, note = load(pair), [], ""
                 events = run(bars, None, pair.endswith("USDT")) if hourly and SEND_SEVEN else []
                 if m15:
-                    events += run_icc(m15) + run_mentor(m15)
+                    events += run_icc(m15)
+                    if pair == "XAU/USD":
+                        events += run_mentor(m15)
                 ok += 1
                 status.append("%s: OK, last price %s. %s" % (pair, fmt(bars[-1][4], pair), note))
             except Exception as err:
@@ -877,7 +884,7 @@ def main():
         print("\n".join(status))
         # Say hello once, and again whenever the list of chats changes
         if hello not in sent:
-            send("Signal bot updated. Now sending ICC and Mentor retest, gold only.\n" + "\n".join(status))
+            send("Signal bot updated. Now sending ICC on gold and EURUSD, Mentor retest on gold.\n" + "\n".join(status))
             sent.append(hello)
     finally:
         # The first run only records what already happened, once Telegram works
