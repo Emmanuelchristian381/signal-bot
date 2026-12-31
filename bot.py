@@ -9,13 +9,27 @@ STRATEGIES = {"A": True, "B": True, "C": True, "D": True, "E": True, "F": True, 
 RANGE_LEN, SHIFT_LEN = 8, 2
 TP_COUNT, TP_STEP = 5, 1.0
 SL_ATR, MAX_BARS = 0.10, 30
+# Filters for each strategy: only trade with the trend (EMA 200), smallest stop (in ATR), London/New York hours only
+FILTERS = {
+    "A": {"trend": True, "minstop": 2.0, "session": False},
+    "B": {"trend": True, "minstop": 0.5, "session": False},
+    "C": {"trend": True, "minstop": 0.5, "session": True},
+    "D": {"trend": False, "minstop": 0.5, "session": True},
+    "E": {"trend": False, "minstop": 0.5, "session": False},
+    "F": {"trend": False, "minstop": 0.5, "session": True},
+    "G": {"trend": False, "minstop": 0.5, "session": True},
+}
 SEND_WINDOW_HOURS = 1
-MINUTES = 15            # candle size
+MINUTES = 60            # candle size (1 hour)
 MAX_SIGNAL_AGE_MIN = 20  # older new signals are not sent
 STATE_FILE = "sent.json"
-NAMES = {"A": "Sweep + CISD", "B": "SMC trend", "C": "CRT turtle soup", "D": "SMC reversal", "E": "APA", "F": "Break and retest", "G": "ICT"}
+NAMES = {"A": "Sweep + CISD", "B": "SMC trend", "C": "CRT turtle soup", "D": "SMC reversal", "E": "APA", "F": "Break and retest", "G": "ICT", "H": "ICC"}
+# The letter shown to you, in order of backtest results (the code keys above stay the same)
+LETTER = {"H": "A", "A": "B", "D": "C", "F": "D", "C": "E", "G": "F", "B": "G", "E": "H"}
+CLOSE_AT = {"A": 2, "B": 5, "C": 5, "D": 5, "E": 5, "F": 5, "G": 5, "H": 3}   # the TP where the trade is closed
 HOUR = 3600
 BAR = MINUTES * 60
+INTERVAL = {15: ("15m", "15min"), 60: ("1h", "1h")}[MINUTES]   # Binance, Twelve Data
 
 # ---------- Prices ----------
 def get_json(url, data=None):
@@ -24,11 +38,11 @@ def get_json(url, data=None):
         return json.load(r)
 
 def binance(symbol):
-    rows = get_json("https://data-api.binance.vision/api/v3/klines?symbol=%s&interval=%dm&limit=1000" % (symbol, MINUTES))
+    rows = get_json("https://data-api.binance.vision/api/v3/klines?symbol=%s&interval=%s&limit=1000" % (symbol, INTERVAL[0]))
     return [(int(r[0]) // 1000, float(r[1]), float(r[2]), float(r[3]), float(r[4])) for r in rows]
 
-def twelve(symbol):
-    q = urllib.parse.urlencode({"symbol": symbol, "interval": "%dmin" % MINUTES, "outputsize": 3000,
+def twelve(symbol, interval=None, size=3000):
+    q = urllib.parse.urlencode({"symbol": symbol, "interval": interval or INTERVAL[1], "outputsize": size,
                                 "timezone": "UTC", "apikey": os.environ["TWELVEDATA_KEY"]})
     d = get_json("https://api.twelvedata.com/time_series?" + q)
     if "values" not in d:
@@ -39,26 +53,123 @@ def twelve(symbol):
         out.append((int(t.timestamp()), float(v["open"]), float(v["high"]), float(v["low"]), float(v["close"])))
     return sorted(out)
 
-def closed(bars):
+def closed(bars, sec=BAR):
     now = time.time()
-    return [b for b in bars if b[0] + BAR <= now]
+    return [x for x in bars if x[0] + sec <= now]
+
+def resample(bars, sec):
+    out = []
+    for t, o, h, l, c in bars:
+        k = t // sec * sec
+        if out and out[-1][0] == k:
+            x = out[-1]
+            out[-1] = (k, x[1], max(x[2], h), min(x[3], l), c)
+        else:
+            out.append((k, o, h, l, c))
+    return out
+
+def load_gold():
+    """Returns (1-hour bars, 15-minute bars for ICC, note). One price request feeds both."""
+    try:
+        m15 = closed(twelve("XAU/USD", "15min", 5000), 900)
+        return closed(resample(m15, HOUR), HOUR), m15, ""
+    except Exception as e:
+        print("XAU/USD feed failed (%s), using gold token PAXG. ICC is paused." % e)
+        gold = [x for x in closed(binance("PAXGUSDT")) if datetime.fromtimestamp(x[0], timezone.utc).weekday() < 5]
+        return gold, [], "Price from PAXG gold token. Check your broker's price before entering."
 
 def load(pair):
-    """Returns (bars, silver_bars or None, note)."""
     if pair.endswith("USDT"):
-        return closed(binance(pair.replace("/", ""))), None, ""
-    if pair != "XAU/USD":
-        return closed(twelve(pair)), None, ""
-    try:
-        gold, note = closed(twelve(pair)), ""
-    except Exception as e:
-        print("XAU/USD feed failed (%s), using gold token PAXG" % e)
-        gold = [b for b in closed(binance("PAXGUSDT")) if datetime.fromtimestamp(b[0], timezone.utc).weekday() < 5]
-        note = "Price from PAXG gold token. Check your broker's price before entering."
-    silver = None  # silver is not available on the free price plan
-    if silver is None:
-        note = (note + " SMT check is off.").strip()
-    return gold, silver, note
+        return closed(binance(pair.replace("/", "")))
+    return closed(twelve(pair))
+
+# ---------- ICC: indication, correction, continuation (gold only) ----------
+def icc_setups(ltf):
+    """4-hour swings give trend and indication; 15-minute swings give correction and continuation."""
+    H = resample(ltf, 4 * HOUR)
+    high = [x[2] for x in H]
+    low = [x[3] for x in H]
+    mh = [x[2] for x in ltf]
+    ml = [x[3] for x in ltf]
+    hs = {1: [], -1: []}              # 4H swing highs (1) and lows (-1)
+    broken = {1: None, -1: None}
+    ls = {1: None, -1: None}          # 15M swings
+    ind, hi, out = None, 0, []
+    for i, (t, o, h, l, c) in enumerate(ltf):
+        while hi < len(H) and H[hi][0] + 4 * HOUR <= t + 900:
+            hc = H[hi][4]
+            if ind and (hc - ind["major"]) * ind["d"] < 0:
+                ind = None            # structure broken
+            for d in (1, -1):
+                if not hs[d] or not hs[-d]:
+                    continue
+                lvl = hs[d][-1]
+                if (hc - lvl) * d > 0 and broken[d] != lvl:          # 1. indication
+                    broken[d] = lvl
+                    trend = (len(hs[1]) > 1 and len(hs[-1]) > 1 and (hs[1][-1] - hs[1][-2]) * d > 0
+                             and (hs[-1][-1] - hs[-1][-2]) * d > 0)
+                    if not trend:     # no higher highs and higher lows (or the reverse): no trade
+                        if ind and ind["d"] != d:
+                            ind = None
+                        continue
+                    ind = {"d": d, "major": hs[-d][-1], "stage": 1, "cx": None, "t": H[hi][0] + 4 * HOUR}
+            sh, sl = pivot(high, hi, 3, 1), pivot(low, hi, 3, -1)
+            if sh is not None:
+                hs[1].append(sh)
+            if sl is not None:
+                hs[-1].append(sl)
+            hi += 1
+        prev_ls = dict(ls)
+        sh, sl = pivot(mh, i, 2, 1), pivot(ml, i, 2, -1)
+        if sh is not None:
+            ls[1] = sh
+        if sl is not None:
+            ls[-1] = sl
+        if not ind or t < ind["t"]:
+            continue
+        d = ind["d"]
+        near = l if d == 1 else h
+        if ind["stage"] == 1:
+            lv = prev_ls[-d]
+            if lv is not None and (c - lv) * d < 0:                   # 2. correction
+                ind["stage"], ind["cx"] = 2, near
+        else:
+            if (near - ind["cx"]) * d < 0:
+                ind["cx"] = near
+            lv = prev_ls[d]
+            if lv is not None and (c - lv) * d > 0 and (c - o) * d > 0:   # 3. continuation
+                stop = ind["cx"] - d * 0.1 * (h - l)
+                ny = datetime.fromtimestamp(t + 900, ZoneInfo("America/New_York"))
+                if (c - stop) * d > 0 and 3 <= ny.hour < 17:          # London and New York only
+                    out.append((i, d, c, stop))
+                ind = None
+    return out
+
+def run_icc(ltf):
+    """One ICC trade at a time: stop loss, or TP3 (3 times the risk)."""
+    events = []
+    setups = {x[0]: x for x in icc_setups(ltf)}
+    trade = None
+    for i, (t, o, h, l, c) in enumerate(ltf):
+        def emit(kind, **info):
+            events.append(dict(time=t, strategy="H", kind=kind, bar=900, **info))
+        if trade:
+            d = trade["d"]
+            if ((l if d == 1 else h) - trade["stop"]) * d <= 0:
+                emit("stopped", stop=trade["stop"])
+                trade = None
+            else:
+                while trade["hit"] < 3 and ((h if d == 1 else l) - trade["tps"][trade["hit"]]) * d >= 0:
+                    trade["hit"] += 1
+                    emit("tp", n=trade["hit"], level=trade["tps"][trade["hit"] - 1])
+                if trade["hit"] == 3:
+                    trade = None
+        elif i in setups:
+            _, d, entry, stop = setups[i]
+            tps = [entry + d * n * abs(entry - stop) for n in (1, 2, 3)]
+            trade = {"d": d, "stop": stop, "tps": tps, "hit": 0}
+            emit("signal", dir=d, market=True, entry=entry, stop=stop, tps=tps)
+    return events
 
 # ---------- Strategy engine ----------
 def pivot(values, i, n, sign):
@@ -89,7 +200,7 @@ def run(bars, silver, crypto):
     rng_hi = rng_lo = min_hi = min_lo = None
     hi_used = lo_used = True
     down_open = up_open = down_hi = down_lo = up_hi = up_lo = None
-    atr = None
+    atr = ema = None
     hour_key, h1h, h1l = None, [], []                 # F: 1-hour candles
     box = {1: None, -1: None}                         # F: level to break (1 up, -1 down)
     f_set = {1: None, -1: None}
@@ -124,15 +235,21 @@ def run(bars, silver, crypto):
         risk = (entry - stop) * d
         if risk <= 0 or not (market or (c - entry) * d > 0):
             return
+        f = FILTERS[k]
+        if f["trend"] and (c - ema) * d <= 0:
+            return
+        if risk < f["minstop"] * atr:
+            return
+        if f["session"] and datetime.fromtimestamp(bars[i][0] + BAR + HOUR, timezone.utc).hour not in (8, 9, 10, 13, 14, 15, 16):
+            return
         old = trades[k]
-        if old["state"] == 1:
-            emit(i, k, "replaced_pending")
-        if old["state"] == 2:
-            emit(i, k, "replaced_open")
+        if old["state"] == 2 and not old.get("quiet"):
+            return            # never replace an open trade, so there is no "close the old trade" message
         t = dict(state=2 if market else 1, dir=d, bar=i, hit=0, entry=entry, stop=stop, risk=risk, step=step, drop=TP_COUNT if at_target else 1)
         trades[k] = t
-        emit(i, k, "signal", dir=d, market=market, entry=entry, stop=stop,
-             tps=[price(t, n) for n in range(1, TP_COUNT + 1)])
+        if market:          # a waiting (limit) setup stays silent until price really gets there
+            emit(i, k, "signal", dir=d, market=True, entry=entry, stop=stop,
+                 tps=[price(t, n) for n in range(1, (2 if k == "A" else TP_COUNT) + 1)])
 
     def manage(i, k):
         t = trades[k]
@@ -145,28 +262,39 @@ def run(bars, silver, crypto):
             if (t["entry"] - worst) * d >= 0:
                 t["state"] = 2
                 filled_now = True
-                emit(i, k, "filled", entry=t["entry"])
             elif (best - price(t, t["drop"])) * d >= 0 or i - t["bar"] > (96 if t["drop"] > 1 else MAX_BARS):
                 t["state"] = 0
-                emit(i, k, "cancelled")
         if t["state"] == 2:
             if (t["stop"] - worst) * d >= 0:
                 t["state"] = 0
-                emit(i, k, "stopped", stop=t["stop"])
-            elif not filled_now:
-                while t["hit"] < TP_COUNT and (best - price(t, t["hit"] + 1)) * d >= 0:
+                if not filled_now and not t.get("quiet"):
+                    emit(i, k, "stopped", stop=t["stop"])
+            elif filled_now:
+                # Alert now, only if the candle still closed between the stop and TP1
+                now = bars[i][4]
+                if (now - t["stop"]) * d > 0 and (price(t, 1) - now) * d > 0:
+                    emit(i, k, "signal", dir=d, market=True, entry=now, stop=t["stop"],
+                         tps=[price(t, n) for n in range(1, (2 if k == "A" else TP_COUNT) + 1)])
+                else:
+                    t["quiet"] = True
+            else:
+                last = 2 if k == "A" else TP_COUNT
+                while t["hit"] < last and (best - price(t, t["hit"] + 1)) * d >= 0:
                     t["hit"] += 1
-                    emit(i, k, "tp", n=t["hit"], level=price(t, t["hit"]))
-                if t["hit"] == TP_COUNT:
+                    if not t.get("quiet"):
+                        emit(i, k, "tp", n=t["hit"], level=price(t, t["hit"]))
+                if t["hit"] == last:
                     t["state"] = 0
 
     prev = None
     for i, (ts, o, h, l, c) in enumerate(bars):
         tr = h - l if prev is None else max(h - l, abs(h - prev[4]), abs(l - prev[4]))
         atr = tr if atr is None else (atr * 13 + tr) / 14
+        ema = c if ema is None else ema + (c - ema) * 2 / 201
 
         # 4-hour candles, swings and trend
-        key = ts // 14400
+        ny = datetime.fromtimestamp(ts + 10800, ZoneInfo("America/New_York"))
+        key = (ny.toordinal(), ny.hour // 4)
         new_block = key != block
         if new_block:
             if block is not None:
@@ -272,6 +400,7 @@ def run(bars, silver, crypto):
                 elif l < crt["lo"] and h <= crt["hi"]:
                     c_set = {"d": 1, "ext": l, "tgt": crt["hi"], "bar": i, "mss": False}
                 if c_set:
+                    c_set["back"] = crt["lo"] if c_set["d"] == 1 else crt["hi"]
                     crt["used"] = True
             if c_set:
                 d = c_set["d"]
@@ -287,7 +416,7 @@ def run(bars, silver, crypto):
                     stop = c_set["ext"] - d * SL_ATR * atr
                     risk = (entry - stop) * d
                     rr = (c_set["tgt"] - entry) * d / risk if risk > 0 else 0
-                    if rr >= 2 and trades["C"]["state"] == 0:
+                    if rr >= 2 and trades["C"]["state"] == 0 and trend == d and (c - c_set["back"]) * d > 0:
                         arm(i, "C", d, entry, stop, False, rr / TP_COUNT, True)
                     c_set = None
 
@@ -383,7 +512,7 @@ def run(bars, silver, crypto):
                 s = f_set[d]
                 if s is None:
                     lv = box[d]
-                    if lv is not None and (c - (lv + d * half)) * d > 0 and prev and (prev[4] - (lv + d * half)) * d <= 0:
+                    if ts % 3600 == 3600 - BAR and i >= 3600 // BAR and lv is not None and (c - (lv + d * half)) * d > 0 and (bars[i - 3600 // BAR][4] - (lv + d * half)) * d <= 0:
                         f_set[d] = {"lv": lv, "half": half, "peak": h if d == 1 else l, "back": False,
                                     "low": None, "hl": False, "bar": i}
                         box[d] = None
@@ -483,23 +612,21 @@ def fmt(v, pair):
     return ("%.3f" if "JPY" in pair else "%.5f") % v
 
 def message(e, pair, note):
-    closed_at = datetime.fromtimestamp(e["time"] + BAR, ZoneInfo("Africa/Lagos"))
-    head = "%s %dM | %s: %s" % (pair, MINUTES, e["strategy"], NAMES[e["strategy"]])
+    sec = e.get("bar", BAR)
+    closed_at = datetime.fromtimestamp(e["time"] + sec, ZoneInfo("Africa/Lagos"))
+    head = "%s %dM | %s: %s" % (pair, sec // 60, LETTER[e["strategy"]], NAMES[e["strategy"]])
     k = e["kind"]
     if k == "signal":
         side = "BUY" if e["dir"] == 1 else "SELL"
         lines = ["%s NEW %s" % ("\U0001F7E2" if e["dir"] == 1 else "\U0001F534", side), head,
-                 "%s: %s" % ("Entry (market)" if e["market"] else "Entry (%s limit)" % side.lower(), fmt(e["entry"], pair)),
+                 "Enter now at market, price about " + fmt(e["entry"], pair),
                  "SL: " + fmt(e["stop"], pair)]
         lines += ["TP%d: %s" % (n + 1, fmt(v, pair)) for n, v in enumerate(e["tps"])]
-        if e["strategy"] != "A":
-            lines.append("New strategy, not tested yet: demo only.")
+        lines.append("Skip it if price has already reached TP1 or SL.")
+        lines.append("Close at TP%d. Use 0.01 lot on demo." % CLOSE_AT[e["strategy"]])
+        lines.append("Not proven to make money. Demo only.")
     else:
-        text = {"filled": lambda: "Entry reached at " + fmt(e["entry"], pair),
-                "cancelled": lambda: "Setup cancelled. Delete the pending order.",
-                "replaced_pending": lambda: "New signal. Delete the old pending order.",
-                "replaced_open": lambda: "New signal. Close the old trade.",
-                "stopped": lambda: "Stop loss hit at " + fmt(e["stop"], pair),
+        text = {"stopped": lambda: "Stop loss hit at " + fmt(e["stop"], pair),
                 "tp": lambda: "TP%d hit at %s" % (e["n"], fmt(e["level"], pair))}[k]()
         lines = [head, text]
     lines.append("Candle closed " + closed_at.strftime("%d %b %H:%M") + " (Lagos)")
@@ -566,41 +693,52 @@ def main():
     sent = [] if first else json.load(open(STATE_FILE))
     hello = "hello|" + hashlib.sha256(os.environ.get("TELEGRAM_CHAT_ID", "").encode()).hexdigest()[:10]
     status, ok = [], 0
-    # Only check once per candle, so two timers never use the price allowance twice
-    ran = "ran|%d" % (time.time() // BAR)
-    if ran in sent and hello in sent:
+    # A to G are checked once an hour, ICC on gold every 15 minutes
+    ran = "ran|%d" % (time.time() // HOUR)
+    quarter = "icc|%d" % (time.time() // 900)
+    hourly = ran not in sent or hello not in sent
+    if not hourly and quarter in sent:
         print("Already checked this candle. Nothing to do.")
         return
     try:
         for pair in PAIRS:
+            if pair != "XAU/USD" and not hourly:
+                continue
             try:
-                bars, silver, note = load(pair)
-                events = run(bars, silver, pair.endswith("USDT"))
+                if pair == "XAU/USD":
+                    bars, m15, note = load_gold()
+                else:
+                    bars, m15, note = load(pair), [], ""
+                events = run(bars, None, pair.endswith("USDT")) if hourly else []
+                if m15:
+                    events += run_icc(m15)
                 ok += 1
                 status.append("%s: OK, last price %s. %s" % (pair, fmt(bars[-1][4], pair), note))
             except Exception as err:
                 status.append("%s: FAILED (%s)" % (pair, err))
                 continue
             for e in events:
-                if time.time() - (e["time"] + BAR) > SEND_WINDOW_HOURS * HOUR:
+                end = e["time"] + e.get("bar", BAR)
+                if time.time() - end > SEND_WINDOW_HOURS * HOUR:
                     continue
                 key = "%s|%s|%s|%s|%s" % (pair, e["strategy"], e["kind"], e.get("n", ""), e["time"])
                 if key in sent:
                     continue
-                late = e["kind"] == "signal" and time.time() - (e["time"] + BAR) > MAX_SIGNAL_AGE_MIN * 60
+                late = e["kind"] == "signal" and time.time() - end > MAX_SIGNAL_AGE_MIN * 60
                 if not first and not late:
                     send(message(e, pair, note))
                 sent.append(key)
         print("\n".join(status))
         # Say hello once, and again whenever the list of chats changes
         if hello not in sent:
-            send("Signal bot connected (%d-minute signals).\n" % MINUTES + "\n".join(status))
+            send("Signal bot connected.\n" + "\n".join(status))
             sent.append(hello)
     finally:
         # The first run only records what already happened, once Telegram works
         if not first or ok and sys.exc_info()[0] is None:
             if ok and sys.exc_info()[0] is None:
-                sent = [k for k in sent if not k.startswith("ran|")] + [ran]
+                sent = [k for k in sent if not k.startswith(("ran|", "icc|"))] + [quarter]
+                sent.append(ran)
             json.dump(sent[-800:], open(STATE_FILE, "w"))
     if not ok:
         sys.exit("Every price feed failed")
