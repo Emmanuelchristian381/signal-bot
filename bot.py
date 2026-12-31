@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 # ---------- Settings you can change ----------
+SEND_SEVEN = False      # True also sends strategies B to H, on all the pairs below
 PAIRS = ["XAU/USD", "EUR/USD", "GBP/USD", "USD/JPY", "AUD/USD", "USD/CAD", "USD/CHF", "NZD/USD",
          "BTC/USDT", "ETH/USDT"]
 STRATEGIES = {"A": True, "B": True, "C": True, "D": True, "E": True, "F": True, "G": True}
@@ -23,9 +24,9 @@ SEND_WINDOW_HOURS = 1
 MINUTES = 60            # candle size (1 hour)
 MAX_SIGNAL_AGE_MIN = 20  # older new signals are not sent
 STATE_FILE = "sent.json"
-NAMES = {"A": "Sweep + CISD", "B": "SMC trend", "C": "CRT turtle soup", "D": "SMC reversal", "E": "APA", "F": "Break and retest", "G": "ICT", "H": "ICC"}
+NAMES = {"A": "Sweep + CISD", "B": "SMC trend", "C": "CRT turtle soup", "D": "SMC reversal", "E": "APA", "F": "Break and retest", "G": "ICT", "H": "ICC", "M": "Mentor Retest"}
 # The letter shown to you, in order of backtest results (the code keys above stay the same)
-LETTER = {"H": "A", "A": "B", "D": "C", "F": "D", "C": "E", "G": "F", "B": "G", "E": "H"}
+LETTER = {"H": "A", "A": "B", "D": "C", "F": "D", "C": "E", "G": "F", "B": "G", "E": "H", "M": "M"}
 CLOSE_AT = {"A": 2, "B": 5, "C": 5, "D": 5, "E": 5, "F": 5, "G": 5, "H": 3}   # the TP where the trade is closed
 HOUR = 3600
 BAR = MINUTES * 60
@@ -169,6 +170,127 @@ def run_icc(ltf):
             tps = [entry + d * n * abs(entry - stop) for n in (1, 2, 3)]
             trade = {"d": d, "stop": stop, "tps": tps, "hit": 0}
             emit("signal", dir=d, market=True, entry=entry, stop=stop, tps=tps)
+    return events
+
+# ---------- Mentor Retest (gold 15M): sweep, strong break, limit order at 50% of the move ----------
+def run_mentor(ltf):
+    """Stop at 78.6%. Half closes at TP1 (end of the move), half at the final target (-27%)."""
+    events = []
+    H4, hi, hs, trend = resample(ltf, 4 * HOUR), 0, {1: [], -1: []}, 0
+    high4 = [x[2] for x in H4]
+    low4 = [x[3] for x in H4]
+    high = [x[2] for x in ltf]
+    low = [x[3] for x in ltf]
+    last = {1: None, -1: None}                # last 15M swing high (1) and low (-1)
+    sweep = {1: None, -1: None}               # keyed by trade direction
+    leg = {1: None, -1: None}
+    order = {1: None, -1: None}               # limit order you are asked to have waiting
+    trade, atr, prev = None, None, None
+
+    def swing(values, i, n, sign):
+        p = i - n
+        if p < n:
+            return None
+        v = values[p]
+        if all((v - values[j]) * sign > 0 for j in range(p - n, p)) and all((v - values[j]) * sign >= 0 for j in range(p + 1, i + 1)):
+            return v
+        return None
+
+    for i, (t, o, h, l, c) in enumerate(ltf):
+        def emit(kind, **info):
+            events.append(dict(time=t, strategy="M", kind=kind, bar=900, **info))
+        tr = h - l if prev is None else max(h - l, abs(h - prev), abs(l - prev))
+        atr = tr if atr is None else (atr * 13 + tr) / 14
+        prev = c
+
+        # 1. was a waiting order reached by this candle?
+        for d in (1, -1):
+            q = order[d]
+            if q and trade is None and ((l if d == 1 else h) - q["entry"]) * d <= 0:
+                trade = dict(q, dir=d, hit=0)
+                order[d] = None
+                emit("filled", dir=d, entry=q["entry"])
+                if order[-d]:
+                    gone, order[-d] = order[-d]["entry"], None
+                    emit("delete", dir=-d, entry=gone)
+        # 2. look after the open trade
+        if trade:
+            d = trade["dir"]
+            if ((l if d == 1 else h) - trade["stop"]) * d <= 0:
+                emit("stopped", stop=trade["stop"], half=trade["hit"] == 1)
+                trade = None
+            else:
+                while trade["hit"] < 2 and ((h if d == 1 else l) - trade["tps"][trade["hit"]]) * d >= 0:
+                    trade["hit"] += 1
+                    emit("tp", n=trade["hit"], level=trade["tps"][trade["hit"] - 1])
+                if trade["hit"] == 2:
+                    trade = None
+
+        # 3. 4-hour trend
+        while hi < len(H4) and H4[hi][0] + 4 * HOUR <= t + 900:
+            sh, sl = swing(high4, hi, 2, 1), swing(low4, hi, 2, -1)
+            if sh is not None:
+                hs[1].append(sh)
+            if sl is not None:
+                hs[-1].append(sl)
+            hi += 1
+            if len(hs[1]) > 1 and len(hs[-1]) > 1:
+                up = hs[1][-1] > hs[1][-2] and hs[-1][-1] > hs[-1][-2]
+                down = hs[1][-1] < hs[1][-2] and hs[-1][-1] < hs[-1][-2]
+                trend = 1 if up else -1 if down else 0
+
+        # 4. sweep, strong break, and the move to retrace
+        for d in (1, -1):
+            far = l if d == 1 else h
+            near = h if d == 1 else l
+            q = leg[d]
+            if q:
+                level = q["end"] - d * 0.5 * (q["end"] - q["org"]) * d
+                touched = (level - far) * d >= 0
+                if i - q["i"] > 48 or (far - q["org"]) * d < 0 or (touched and i > q["i"]):
+                    leg[d] = None
+                elif (near - q["end"]) * d > 0:
+                    q["end"] = near
+            ls = last[-d]
+            if ls is not None and (ls - far) * d > 0:
+                if sweep[d] is None or i - sweep[d]["i"] > 30:
+                    sweep[d] = {"i": i, "ext": far, "brk": last[d]}
+            s = sweep[d]
+            if s:
+                s["ext"] = min(s["ext"], far) if d == 1 else max(s["ext"], far)
+                if i - s["i"] > 30:
+                    sweep[d] = s = None
+            if s and s["brk"] is not None and (c - s["brk"]) * d > 0 and (c - o) * d > 0 and abs(c - o) > 0.8 * atr:
+                if (near - s["ext"]) * d > 2 * atr:
+                    leg[d] = {"org": s["ext"], "end": near, "i": i}
+                sweep[d] = None
+        sh, sl = swing(high, i, 3, 1), swing(low, i, 3, -1)
+        if sh is not None:
+            last[1] = sh
+        if sl is not None:
+            last[-1] = sl
+
+        # 5. which order should be waiting during the next candle?
+        lagos = datetime.fromtimestamp(t + 1800, ZoneInfo("Africa/Lagos")).hour
+        session = 7 <= lagos < 11 or 13 <= lagos < 16
+        for d in (1, -1):
+            new, q = None, leg[d]
+            if q and trade is None and session and trend == d:
+                size = (q["end"] - q["org"]) * d
+                entry = q["end"] - d * 0.5 * size
+                stop = q["end"] - d * 0.786 * size
+                if (entry - stop) * d > 1.35 and (c - entry) * d > 0:
+                    new = {"entry": entry, "stop": stop, "tps": [q["end"], q["end"] + d * 0.27 * size]}
+            old = order[d]
+            if new and not old:
+                emit("order", dir=d, **new)
+            elif new and abs(new["entry"] - old["entry"]) > 0.3:
+                emit("change", dir=d, **new)
+            elif old and not new:
+                emit("delete", dir=d, entry=old["entry"])
+            elif old:
+                new = old                  # tiny move: leave the order where it is
+            order[d] = new
     return events
 
 # ---------- Strategy engine ----------
@@ -616,18 +738,42 @@ def message(e, pair, note):
     closed_at = datetime.fromtimestamp(e["time"] + sec, ZoneInfo("Africa/Lagos"))
     head = "%s %dM | %s: %s" % (pair, sec // 60, LETTER[e["strategy"]], NAMES[e["strategy"]])
     k = e["kind"]
-    if k == "signal":
+    if e["strategy"] == "M" and k in ("order", "change", "delete", "filled", "tp"):
+        side = "BUY" if e.get("dir") == 1 else "SELL"
+        if k in ("order", "change"):
+            title = "NEW ORDER: place %s LIMIT" % side if k == "order" else "MOVE your %s LIMIT order to these prices" % side
+            d = abs(e["entry"] - e["stop"])     # $ lost per 0.01 lot if the stop is hit
+            lines = ["\U0001F7E1 " + title, head, "Entry: " + fmt(e["entry"], pair), "SL: " + fmt(e["stop"], pair),
+                     "TP1: " + fmt(e["tps"][0], pair), "TP2: " + fmt(e["tps"][1], pair)]
+            if 2 * d <= 30:
+                lines.append("Use 2 orders of 0.01 lot: one with TP1, one with TP2. Loss if SL is hit: about $%.0f." % (2 * d))
+            elif d <= 30:
+                lines.append("Use only 1 order of 0.01 lot, with TP1. Loss if SL is hit: about $%.0f." % d)
+            else:
+                lines.append("SKIP this one: even 0.01 lot would risk about $%.0f." % d)
+            lines += ["It is NOT a trade until price reaches the entry.", "Results not proven. You can lose money."]
+        elif k == "delete":
+            lines = ["\u26AA DELETE your unfilled %s LIMIT orders at %s" % (side, fmt(e["entry"], pair)), head]
+        elif k == "filled":
+            lines = ["\U0001F535 %s order reached at %s. You are in the trade." % (side, fmt(e["entry"], pair)), head]
+        else:
+            lines = [head, "%s hit at %s" % ("TP1" if e["n"] == 1 else "TP2", fmt(e["level"], pair))]
+    elif k == "signal":
         side = "BUY" if e["dir"] == 1 else "SELL"
         lines = ["%s NEW %s" % ("\U0001F7E2" if e["dir"] == 1 else "\U0001F534", side), head,
                  "Enter now at market, price about " + fmt(e["entry"], pair),
                  "SL: " + fmt(e["stop"], pair)]
         lines += ["TP%d: %s" % (n + 1, fmt(v, pair)) for n, v in enumerate(e["tps"])]
         lines.append("Skip it if price has already reached TP1 or SL.")
-        lines.append("Close at TP%d. Use 0.01 lot on demo." % CLOSE_AT[e["strategy"]])
-        lines.append("Not proven to make money. Demo only.")
+        lines.append("Close at TP%d. Use 0.01 lot." % CLOSE_AT[e["strategy"]])
+        if pair == "XAU/USD":
+            lines.append("If SL is hit you lose about $%.0f. Skip it if that is more than $30." % abs(e["entry"] - e["stop"]))
+        lines.append("Results not proven. You can lose money.")
     else:
         text = {"stopped": lambda: "Stop loss hit at " + fmt(e["stop"], pair),
                 "tp": lambda: "TP%d hit at %s" % (e["n"], fmt(e["level"], pair))}[k]()
+        if e["strategy"] == "M" and e.get("half"):
+            text += " on the second order (TP1 was already taken)"
         lines = [head, text]
     lines.append("Candle closed " + closed_at.strftime("%d %b %H:%M") + " (Lagos)")
     if note:
@@ -691,7 +837,7 @@ def send(text):
 def main():
     first = not os.path.exists(STATE_FILE)
     sent = [] if first else json.load(open(STATE_FILE))
-    hello = "hello|" + hashlib.sha256(os.environ.get("TELEGRAM_CHAT_ID", "").encode()).hexdigest()[:10]
+    hello = "hello|v2|" + hashlib.sha256(os.environ.get("TELEGRAM_CHAT_ID", "").encode()).hexdigest()[:10]
     status, ok = [], 0
     # A to G are checked once an hour, ICC on gold every 15 minutes
     ran = "ran|%d" % (time.time() // HOUR)
@@ -701,7 +847,7 @@ def main():
         print("Already checked this candle. Nothing to do.")
         return
     try:
-        for pair in PAIRS:
+        for pair in (PAIRS if SEND_SEVEN else ["XAU/USD"]):
             if pair != "XAU/USD" and not hourly:
                 continue
             try:
@@ -709,9 +855,9 @@ def main():
                     bars, m15, note = load_gold()
                 else:
                     bars, m15, note = load(pair), [], ""
-                events = run(bars, None, pair.endswith("USDT")) if hourly else []
+                events = run(bars, None, pair.endswith("USDT")) if hourly and SEND_SEVEN else []
                 if m15:
-                    events += run_icc(m15)
+                    events += run_icc(m15) + run_mentor(m15)
                 ok += 1
                 status.append("%s: OK, last price %s. %s" % (pair, fmt(bars[-1][4], pair), note))
             except Exception as err:
@@ -721,17 +867,17 @@ def main():
                 end = e["time"] + e.get("bar", BAR)
                 if time.time() - end > SEND_WINDOW_HOURS * HOUR:
                     continue
-                key = "%s|%s|%s|%s|%s" % (pair, e["strategy"], e["kind"], e.get("n", ""), e["time"])
+                key = "%s|%s|%s|%s|%s" % (pair, e["strategy"], e["kind"], e.get("n", e.get("dir", "")), e["time"])
                 if key in sent:
                     continue
-                late = e["kind"] == "signal" and time.time() - end > MAX_SIGNAL_AGE_MIN * 60
+                late = e["kind"] in ("signal", "order", "change") and time.time() - end > MAX_SIGNAL_AGE_MIN * 60
                 if not first and not late:
                     send(message(e, pair, note))
                 sent.append(key)
         print("\n".join(status))
         # Say hello once, and again whenever the list of chats changes
         if hello not in sent:
-            send("Signal bot connected.\n" + "\n".join(status))
+            send("Signal bot updated. Now sending ICC and Mentor retest, gold only.\n" + "\n".join(status))
             sent.append(hello)
     finally:
         # The first run only records what already happened, once Telegram works
