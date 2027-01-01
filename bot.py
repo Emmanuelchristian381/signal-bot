@@ -3,10 +3,12 @@ from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 # ---------- Settings you can change ----------
-SEND_SEVEN = False      # True also sends strategies B to H, on all the pairs below
-ICC_EXTRA = ["EUR/USD"]  # other pairs for ICC only (Mentor stays on gold)
+SEND_SEVEN = False      # True also sends strategies B to H
 PAIRS = ["XAU/USD", "EUR/USD", "GBP/USD", "USD/JPY", "AUD/USD", "USD/CAD", "USD/CHF", "NZD/USD",
-         "BTC/USDT", "ETH/USDT"]
+         "BTC/USDT", "ETH/USDT"]      # ICC and Mentor retest run on every one of these
+# usual spread, used by Mentor retest to ignore tiny setups (crypto uses 0.05% of price)
+SPREAD = {"EUR/USD": .0001, "GBP/USD": .00015, "USD/JPY": .012, "AUD/USD": .00012,
+          "USD/CAD": .00018, "USD/CHF": .00015, "NZD/USD": .00018}
 STRATEGIES = {"A": True, "B": True, "C": True, "D": True, "E": True, "F": True, "G": True}
 RANGE_LEN, SHIFT_LEN = 8, 2
 TP_COUNT, TP_STEP = 5, 1.0
@@ -42,6 +44,21 @@ def get_json(url, data=None):
 def binance(symbol):
     rows = get_json("https://data-api.binance.vision/api/v3/klines?symbol=%s&interval=%s&limit=1000" % (symbol, INTERVAL[0]))
     return [(int(r[0]) // 1000, float(r[1]), float(r[2]), float(r[3]), float(r[4])) for r in rows]
+
+def binance_long(symbol, count=5000):
+    rows, end = [], ""
+    while len(rows) < count:
+        page = get_json("https://data-api.binance.vision/api/v3/klines?symbol=%s&interval=15m&limit=1000%s" % (symbol, end))
+        if not page:
+            break
+        rows = page + rows
+        end = "&endTime=%d" % (page[0][0] - 1)
+    return [(int(r[0]) // 1000, float(r[1]), float(r[2]), float(r[3]), float(r[4])) for r in rows]
+
+def market_closed():
+    """Gold and forex are shut from Friday 22:00 to Sunday 22:00 UTC."""
+    n = datetime.fromtimestamp(time.time(), timezone.utc)
+    return n.weekday() == 5 or (n.weekday() == 4 and n.hour >= 23) or (n.weekday() == 6 and n.hour < 22)
 
 def twelve(symbol, interval=None, size=3000):
     q = urllib.parse.urlencode({"symbol": symbol, "interval": interval or INTERVAL[1], "outputsize": size,
@@ -174,7 +191,7 @@ def run_icc(ltf):
     return events
 
 # ---------- Mentor Retest (gold 15M): sweep, strong break, limit order at 50% of the move ----------
-def run_mentor(ltf):
+def run_mentor(ltf, min_risk=1.35, move=0.3):
     """Stop at 78.6%. Half closes at TP1 (end of the move), half at the final target (-27%)."""
     events = []
     H4, hi, hs, trend = resample(ltf, 4 * HOUR), 0, {1: [], -1: []}, 0
@@ -280,12 +297,12 @@ def run_mentor(ltf):
                 size = (q["end"] - q["org"]) * d
                 entry = q["end"] - d * 0.5 * size
                 stop = q["end"] - d * 0.786 * size
-                if (entry - stop) * d > 1.35 and (c - entry) * d > 0:
+                if (entry - stop) * d > min_risk and (c - entry) * d > 0:
                     new = {"entry": entry, "stop": stop, "tps": [q["end"], q["end"] + d * 0.27 * size]}
             old = order[d]
             if new and not old:
                 emit("order", dir=d, **new)
-            elif new and abs(new["entry"] - old["entry"]) > 0.3:
+            elif new and abs(new["entry"] - old["entry"]) > move:
                 emit("change", dir=d, **new)
             elif old and not new:
                 emit("delete", dir=d, entry=old["entry"])
@@ -734,6 +751,27 @@ def fmt(v, pair):
         return "%.2f" % v
     return ("%.3f" if "JPY" in pair else "%.5f") % v
 
+def test_note(strategy, pair):
+    """What the past-price tests showed for this strategy on this pair."""
+    if pair in ("NZD/USD", "ETH/USDT"):
+        return "Test note: this pair has not been tested."
+    if strategy == "H":
+        if pair in ("USD/JPY", "AUD/USD"):
+            return "Test note: ICC lost on this pair."
+        if pair in ("GBP/USD", "USD/CAD", "USD/CHF"):
+            return "Test note: ICC lost on this pair in older years."
+    if strategy == "M" and pair != "XAU/USD":
+        return "Test note: Mentor retest lost on this pair." if pair != "BTC/USDT" else "Test note: Mentor retest was weak on BTC."
+    return ""
+
+def dollars(distance, price, pair):
+    """About how many dollars 0.01 lot moves over this distance."""
+    if pair.startswith("XAU"):
+        return distance
+    if pair.endswith("USDT"):
+        return distance * 0.01
+    return distance * 1000 / (price if pair.startswith("USD/") else 1)
+
 def message(e, pair, note):
     sec = e.get("bar", BAR)
     closed_at = datetime.fromtimestamp(e["time"] + sec, ZoneInfo("Africa/Lagos"))
@@ -743,7 +781,7 @@ def message(e, pair, note):
         side = "BUY" if e.get("dir") == 1 else "SELL"
         if k in ("order", "change"):
             title = "NEW ORDER: place %s LIMIT" % side if k == "order" else "MOVE your %s LIMIT order to these prices" % side
-            d = abs(e["entry"] - e["stop"])     # $ lost per 0.01 lot if the stop is hit
+            d = dollars(abs(e["entry"] - e["stop"]), e["entry"], pair)     # $ lost per 0.01 lot
             lines = ["\U0001F7E1 " + title, head, "Entry: " + fmt(e["entry"], pair), "SL: " + fmt(e["stop"], pair),
                      "TP1: " + fmt(e["tps"][0], pair), "TP2: " + fmt(e["tps"][1], pair)]
             if 2 * d <= 30:
@@ -767,9 +805,8 @@ def message(e, pair, note):
         lines += ["TP%d: %s" % (n + 1, fmt(v, pair)) for n, v in enumerate(e["tps"])]
         lines.append("Skip it if price has already reached TP1 or SL.")
         lines.append("Close at TP%d. Use 0.01 lot." % CLOSE_AT[e["strategy"]])
-        if pair in ("XAU/USD", "EUR/USD"):
-            loss = abs(e["entry"] - e["stop"]) * (1 if pair == "XAU/USD" else 1000)     # $ at 0.01 lot
-            lines.append("If SL is hit you lose about $%.0f. Skip it if that is more than $30." % loss)
+        loss = dollars(abs(e["entry"] - e["stop"]), e["entry"], pair)
+        lines.append("If SL is hit you lose about $%.0f at 0.01 lot. Skip it if that is more than $30." % loss)
         lines.append("Results not proven. You can lose money.")
     else:
         text = {"stopped": lambda: "Stop loss hit at " + fmt(e["stop"], pair),
@@ -777,6 +814,8 @@ def message(e, pair, note):
         if e["strategy"] == "M" and e.get("half"):
             text += " on the second order (TP1 was already taken)"
         lines = [head, text]
+    if k in ("signal", "order") and test_note(e["strategy"], pair):
+        lines.append(test_note(e["strategy"], pair))
     lines.append("Candle closed " + closed_at.strftime("%d %b %H:%M") + " (Lagos)")
     if note:
         lines.append(note)
@@ -839,32 +878,36 @@ def send(text):
 def main():
     first = not os.path.exists(STATE_FILE)
     sent = [] if first else json.load(open(STATE_FILE))
-    hello = "hello|v3|" + hashlib.sha256(os.environ.get("TELEGRAM_CHAT_ID", "").encode()).hexdigest()[:10]
+    hello = "hello|v5|" + hashlib.sha256(os.environ.get("TELEGRAM_CHAT_ID", "").encode()).hexdigest()[:10]
     status, ok = [], 0
     # A to G are checked once an hour, ICC on gold every 15 minutes
     ran = "ran|%d" % (time.time() // HOUR)
     quarter = "icc|%d" % (time.time() // 900)
     hourly = ran not in sent or hello not in sent
-    if not hourly and quarter in sent:
+    if hello in sent and quarter in sent:
         print("Already checked this candle. Nothing to do.")
         return
     try:
-        for pair in (PAIRS if SEND_SEVEN else ["XAU/USD"] + ICC_EXTRA):
-            if pair != "XAU/USD" and pair not in ICC_EXTRA and not hourly:
+        for pair in PAIRS:
+            crypto = pair.endswith("USDT")
+            if not crypto and market_closed() and hello in sent:
+                status.append("%s: market closed" % pair)
                 continue
             try:
+                note = ""
                 if pair == "XAU/USD":
                     bars, m15, note = load_gold()
-                elif pair in ICC_EXTRA:
-                    m15, note = closed(twelve(pair, "15min", 5000), 900), ""
-                    bars = closed(resample(m15, HOUR), HOUR)
                 else:
-                    bars, m15, note = load(pair), [], ""
-                events = run(bars, None, pair.endswith("USDT")) if hourly and SEND_SEVEN else []
+                    m15 = closed(binance_long(pair.replace("/", "")) if crypto else twelve(pair, "15min", 5000), 900)
+                    bars = closed(resample(m15, HOUR), HOUR)
+                events = run(bars, None, crypto) if hourly and SEND_SEVEN else []
                 if m15:
                     events += run_icc(m15)
                     if pair == "XAU/USD":
                         events += run_mentor(m15)
+                    else:
+                        spread = 0.0005 * m15[-1][4] if crypto else SPREAD[pair]
+                        events += run_mentor(m15, 4.5 * spread, spread)
                 ok += 1
                 status.append("%s: OK, last price %s. %s" % (pair, fmt(bars[-1][4], pair), note))
             except Exception as err:
@@ -884,7 +927,7 @@ def main():
         print("\n".join(status))
         # Say hello once, and again whenever the list of chats changes
         if hello not in sent:
-            send("Signal bot updated. Now sending ICC on gold and EURUSD, Mentor retest on gold.\n" + "\n".join(status))
+            send("Signal bot updated. Now sending ICC and Mentor retest on all pairs.\n" + "\n".join(status))
             sent.append(hello)
     finally:
         # The first run only records what already happened, once Telegram works
@@ -893,7 +936,7 @@ def main():
                 sent = [k for k in sent if not k.startswith(("ran|", "icc|"))] + [quarter]
                 sent.append(ran)
             json.dump(sent[-800:], open(STATE_FILE, "w"))
-    if not ok:
+    if not ok and not market_closed():
         sys.exit("Every price feed failed")
 
 if __name__ == "__main__":
